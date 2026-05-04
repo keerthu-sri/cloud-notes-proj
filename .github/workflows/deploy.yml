@@ -1,79 +1,123 @@
-name: Cloud Notes Sharing CI/CD Pipeline
+name: Deploy Notes App
 
 on:
   push:
     branches:
       - main
-  pull_request:
-    branches:
-      - main
+  workflow_dispatch:
 
 jobs:
-
-  build-and-test:
+  deploy-frontend:
+    name: Build and Deploy Frontend to S3
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: notesharing-notes/frontend
 
     steps:
-      - name: Checkout Source Code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup PHP Environment
-        uses: shivammathur/setup-php@v2
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          php-version: '8.2'
+          node-version: 20
+          cache: npm
+          cache-dependency-path: notesharing-notes/frontend/package-lock.json
 
-      - name: Validate PHP Version
-        run: php -v
+      - name: Install frontend dependencies
+        run: npm ci
 
-      - name: Check Project Files
-        run: ls -la
+      - name: Build static frontend
+        run: npm run build
+        env:
+          NEXT_PUBLIC_API_URL: ${{ secrets.NEXT_PUBLIC_API_URL }}
 
-      - name: Start Local PHP Server
-        run: |
-          php -S localhost:8000 > server.log 2>&1 &
-          sleep 5
-
-      - name: Test Homepage
-        run: curl http://localhost:8000
-
-      - name: Upload Logs if Failure
-        if: failure()
-        uses: actions/upload-artifact@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          name: server-logs
-          path: server.log
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
 
-  docker-build:
+      - name: Upload frontend to S3
+        run: aws s3 sync out s3://${{ secrets.FRONTEND_S3_BUCKET }} --delete
+
+  deploy-backend:
+    name: Deploy Backend Docker App to EC2
     runs-on: ubuntu-latest
-    needs: build-and-test
+    needs: deploy-frontend
 
     steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v4
+      - name: Deploy backend over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
 
-      - name: Build Docker Image
-        run: docker build -t cloud-notes-app .
+            APP_DIR="$HOME/cloud-notes-proj"
+            REPO_URL="https://github.com/keerthu-sri/cloud-notes-proj.git"
+            BACKEND_DIR="$APP_DIR/notesharing-notes/backend"
 
-      - name: Verify Docker Image
-        run: docker images
+            sudo apt-get update
+            sudo apt-get install -y docker.io git nginx
+            sudo systemctl enable docker
+            sudo systemctl start docker
 
-  deploy:
-    runs-on: ubuntu-latest
-    needs: docker-build
-    if: github.ref == 'refs/heads/main'
+            if [ ! -d "$APP_DIR/.git" ]; then
+              rm -rf "$APP_DIR"
+              git clone "$REPO_URL" "$APP_DIR"
+            fi
 
-    steps:
-      - name: Deploy Notification
-        run: echo "Ready for deployment to AWS EC2 / Firebase Hosting"
+            cd "$APP_DIR"
+            git fetch origin main
+            git reset --hard origin/main
 
-      # Future Auto Deployment Example:
-      # - name: SSH Deploy to EC2
-      #   uses: appleboy/ssh-action@v1.0.3
-      #   with:
-      #     host: ${{ secrets.EC2_HOST }}
-      #     username: ubuntu
-      #     key: ${{ secrets.EC2_KEY }}
-      #     script: |
-      #       cd /var/www/notes-app
-      #       git pull origin main
-      #       docker-compose up -d --build
+            cd "$BACKEND_DIR"
+
+            cat > .env <<EOF
+            AWS_REGION=${{ secrets.AWS_REGION }}
+            AWS_S3_BUCKET=${{ secrets.AWS_S3_BUCKET }}
+            DYNAMODB_USERS_TABLE=${{ secrets.DYNAMODB_USERS_TABLE }}
+            DYNAMODB_NOTES_TABLE=${{ secrets.DYNAMODB_NOTES_TABLE }}
+            JWT_SECRET_KEY=${{ secrets.JWT_SECRET_KEY }}
+            JWT_ALGORITHM=HS256
+            JWT_EXPIRE_MINUTES=10080
+            GROQ_API_KEY=${{ secrets.GROQ_API_KEY }}
+            FRONTEND_URL=${{ secrets.FRONTEND_URL }}
+            EOF
+
+            sudo docker stop notes-backend || true
+            sudo docker rm notes-backend || true
+            sudo docker build -f DockerFile -t notes-backend .
+            sudo docker run -d \
+              --name notes-backend \
+              --env-file .env \
+              -p 8000:8000 \
+              --restart unless-stopped \
+              notes-backend
+
+            sudo tee /etc/nginx/sites-available/notes-backend > /dev/null <<EOF
+            server {
+                listen 80;
+                server_name ${{ secrets.EC2_HOST }};
+
+                location / {
+                    proxy_pass http://127.0.0.1:8000;
+                    proxy_set_header Host \$host;
+                    proxy_set_header X-Real-IP \$remote_addr;
+                    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+                    proxy_set_header X-Forwarded-Proto \$scheme;
+                }
+            }
+            EOF
+
+            sudo ln -sf /etc/nginx/sites-available/notes-backend /etc/nginx/sites-enabled/notes-backend
+            sudo rm -f /etc/nginx/sites-enabled/default
+            sudo nginx -t
+            sudo systemctl restart nginx
+
+            curl -f http://127.0.0.1:8000/health
